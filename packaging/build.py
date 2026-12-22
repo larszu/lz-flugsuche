@@ -8,13 +8,19 @@ Ergebnis in release/:
 """
 from __future__ import annotations
 
+import base64
+import contextlib
+import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 from pathlib import Path
 
 WURZEL = Path(__file__).resolve().parent.parent
@@ -32,78 +38,112 @@ def version_setzen(v: str) -> None:
 
 SIGNIER_SECRETS = ("MAC_CERT_P12_BASE64", "MAC_CERT_PASSWORD", "APPLE_API_KEY_P8_BASE64",
                    "APPLE_API_KEY_ID", "APPLE_API_ISSUER")
+MACHO = {bytes.fromhex(m) for m in ("feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe", "cafebabf")}
 
 
-def mac_signieren(app: Path, rechte: Path) -> bool:
-    """Signiert das Bundle mit der Developer ID, sonst ad hoc. Gibt zurueck, ob richtig signiert wurde.
+def lauf(*befehl: str, versuche: int = 1) -> str:
+    """Fuehrt aus und zeigt im Fehlerfall die Meldung des Programms, nicht nur den Rueckgabewert.
 
-    Mit Hardened Runtime muss jede eingebettete Mach-O-Datei einzeln signiert sein, sonst
-    lehnt die Notarisierung ab. Von innen nach aussen, weil das Signieren eines Frameworks
-    die Signaturen darin sonst wieder aufbricht (`--deep` ist zum Signieren abgekuendigt).
+    Die Argumente bleiben aus der Meldung heraus: darin stehen Passwoerter.
+    """
+    for versuch in range(1, versuche + 1):
+        e = subprocess.run(befehl, capture_output=True, text=True)
+        if e.returncode == 0:
+            return e.stdout
+        meldung = (e.stderr.strip() or e.stdout.strip())
+        # Nur der Zeitstempeldienst von Apple faellt gelegentlich aus; alles andere ist ein echter Fehler.
+        if "timestamp" not in meldung.lower() or versuch == versuche:
+            raise RuntimeError(f"{befehl[0]} {befehl[1]} fehlgeschlagen: {meldung}")
+        time.sleep(5 * versuch)
+    raise AssertionError("unerreichbar")
+
+
+def macho_dateien(app: Path) -> list[Path]:
+    """Alle Mach-O-Dateien im Bundle, die tiefsten zuerst."""
+    teile = []
+    for d in app.rglob("*"):
+        if d.is_file() and not d.is_symlink():
+            with d.open("rb") as f:
+                if f.read(4) in MACHO:
+                    teile.append(d)
+    return sorted(teile, key=lambda d: len(d.parts), reverse=True)
+
+
+@contextlib.contextmanager
+def mac_signierung():
+    """Schluesselbund und Schluessel fuer die Dauer des Baus; None ohne vollstaendigen Satz Secrets.
+
+    Raeumt immer auf, auch bei Abbruch: Suchliste zurueck, Bund und Schluesseldateien weg.
     Siehe lz-lizenz/docs/signierung.md.
     """
     if not all(os.environ.get(k) for k in SIGNIER_SECRETS):
         print("macOS: kein vollstaendiger Satz Signier-Secrets - ad hoc signiert, nicht notarisiert")
-        subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
-        return False
+        yield None
+        return
+    vorher = re.findall(r'"([^"]+)"', lauf("security", "list-keychains", "-d", "user"))
+    with tempfile.TemporaryDirectory() as tmp:
+        bund, p12, p8 = (Path(tmp) / n for n in ("bau.keychain-db", "zert.p12", "schluessel.p8"))
+        try:
+            p12.write_bytes(base64.b64decode(os.environ["MAC_CERT_P12_BASE64"]))
+            p8.write_bytes(base64.b64decode(os.environ["APPLE_API_KEY_P8_BASE64"]))
+            passwort = secrets.token_hex(32)
+            lauf("security", "create-keychain", "-p", passwort, str(bund))
+            # Ohne diese Zeile sperrt sich der Bund nach fuenf Minuten, mitten im Signieren.
+            lauf("security", "set-keychain-settings", "-lut", "21600", str(bund))
+            lauf("security", "unlock-keychain", "-p", passwort, str(bund))
+            # codesign sucht in der Suchliste, --keychain allein genuegt nicht.
+            lauf("security", "list-keychains", "-d", "user", "-s", str(bund), *vorher)
+            lauf("security", "import", str(p12), "-k", str(bund),
+                 "-P", os.environ["MAC_CERT_PASSWORD"], "-T", "/usr/bin/codesign")
+            lauf("security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
+                 "-s", "-k", passwort, str(bund))
+            # Der Fingerabdruck ist eindeutig, auch wenn zwei Zertifikate gleich heissen.
+            treffer = re.search(r'([0-9A-F]{40}) "(Developer ID Application: [^"]*)"',
+                                lauf("security", "find-identity", "-v", "-p", "codesigning", str(bund)))
+            if not treffer:
+                raise RuntimeError('In der .p12 steckt kein gueltiges "Developer ID Application".')
+            print(f"macOS: {treffer.group(2)}, Notarisierung mit notarytool")
+            yield {"bund": str(bund), "identitaet": treffer.group(1), "p8": str(p8)}
+        finally:
+            subprocess.run(["security", "list-keychains", "-d", "user", "-s", *vorher], capture_output=True)
+            subprocess.run(["security", "delete-keychain", str(bund)], capture_output=True)
 
-    import base64, secrets, tempfile
-    ordner = Path(tempfile.mkdtemp())
-    bund = ordner / "bau.keychain-db"
-    p12, p8 = ordner / "zert.p12", ordner / "schluessel.p8"
-    p12.write_bytes(base64.b64decode("".join(os.environ["MAC_CERT_P12_BASE64"].split())))
-    p8.write_bytes(base64.b64decode("".join(os.environ["APPLE_API_KEY_P8_BASE64"].split())))
-    passwort = secrets.token_hex(32)
-    lauf = lambda *a: subprocess.run(list(a), check=True, capture_output=True)
-    try:
-        lauf("security", "create-keychain", "-p", passwort, str(bund))
-        lauf("security", "unlock-keychain", "-p", passwort, str(bund))
-        vorhanden = subprocess.run(["security", "list-keychains", "-d", "user"],
-                                   capture_output=True, text=True, check=True).stdout.replace('"', "").split()
-        lauf("security", "list-keychains", "-d", "user", "-s", str(bund), *vorhanden)
-        lauf("security", "import", str(p12), "-k", str(bund),
-             "-P", os.environ["MAC_CERT_PASSWORD"], "-T", "/usr/bin/codesign")
-        lauf("security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
-             "-s", "-k", passwort, str(bund))
-        gefunden = subprocess.run(["security", "find-identity", "-v", "-p", "codesigning", str(bund)],
-                                  capture_output=True, text=True, check=True).stdout
-        treffer = re.search(r'"(Developer ID Application: [^"]*)"', gefunden)
-        if not treffer:
-            raise SystemExit('In der .p12 steckt kein "Developer ID Application".')
-        identitaet = treffer.group(1)
-        print(f"macOS: {identitaet}, Notarisierung mit notarytool")
 
+def mac_signieren(app: Path, rechte: Path, sig: dict | None) -> None:
+    """Signiert das Bundle mit der Developer ID, ohne Zertifikat ad hoc.
+
+    Die Notarisierung verlangt, dass jede eingebettete Mach-O-Datei einzeln signiert ist.
+    Von innen nach aussen, weil das Signieren von Teilen eine aeussere Signatur bricht
+    (`--deep` ist zum Signieren abgekuendigt). Entitlements gehoeren nur an das Bundle.
+    """
+    if sig is None:
+        lauf("codesign", "--force", "--deep", "--sign", "-", str(app))
+    else:
         befehl = ["codesign", "--force", "--options", "runtime", "--timestamp",
-                  "--keychain", str(bund), "--sign", identitaet, "--entitlements", str(rechte)]
-        teile = [d for d in app.rglob("*") if d.is_file() and not d.is_symlink()
-                 and b"Mach-O" in subprocess.run(["file", "-b", str(d)], capture_output=True).stdout]
-        for datei in sorted(teile, key=lambda d: len(d.parts), reverse=True):
-            lauf(*befehl, str(datei))
-        lauf(*befehl, str(app))
-        lauf("codesign", "--verify", "--deep", "--strict", str(app))
+                  "--keychain", sig["bund"], "--sign", sig["identitaet"]]
+        teile = macho_dateien(app)
+        for datei in teile:
+            lauf(*befehl, str(datei), versuche=4)
+        lauf(*befehl, "--entitlements", str(rechte), str(app), versuche=4)
         print(f"  {len(teile)} eingebettete Mach-O-Dateien signiert")
-
-        globals()["_NOTAR"] = (ordner, p8)
-        return True
-    except Exception:
-        subprocess.run(["security", "delete-keychain", str(bund)], capture_output=True)
-        shutil.rmtree(ordner, ignore_errors=True)
-        raise
+    lauf("codesign", "--verify", "--deep", "--strict", str(app))
 
 
-def mac_notarisieren(einreichen: Path, anheften: Path) -> None:
+def mac_notarisieren(einreichen: Path, anheften: Path, sig: dict | None) -> None:
     """Reicht bei notarytool ein und heftet das Ergebnis an."""
-    ordner, p8 = globals()["_NOTAR"]
-    try:
-        subprocess.run(["xcrun", "notarytool", "submit", str(einreichen), "--key", str(p8),
-                        "--key-id", os.environ["APPLE_API_KEY_ID"],
-                        "--issuer", os.environ["APPLE_API_ISSUER"], "--wait"], check=True)
-        subprocess.run(["xcrun", "stapler", "staple", str(anheften)], check=True)
-        subprocess.run(["xcrun", "stapler", "validate", str(anheften)], check=True)
-    finally:
-        subprocess.run(["security", "delete-keychain", str(ordner / "bau.keychain-db")], capture_output=True)
-        shutil.rmtree(ordner, ignore_errors=True)
+    if sig is None:
+        return
+    zugang = ["--key", sig["p8"], "--key-id", os.environ["APPLE_API_KEY_ID"],
+              "--issuer", os.environ["APPLE_API_ISSUER"]]
+    # notarytool endet je nach Fassung auch bei "Invalid" mit 0, deshalb den Status selbst lesen.
+    e = json.loads(lauf("xcrun", "notarytool", "submit", str(einreichen), *zugang,
+                        "--wait", "--output-format", "json"))
+    if e.get("status") != "Accepted":
+        print(lauf("xcrun", "notarytool", "log", e["id"], *zugang))
+        raise RuntimeError(f"Notarisierung abgelehnt: {e.get('status')}")
+    lauf("xcrun", "stapler", "staple", str(anheften))
+    lauf("xcrun", "stapler", "validate", str(anheften))
+    print(f"  notarisiert und geheftet: {anheften.name}")
 
 
 def lizenzen() -> Path:
@@ -162,13 +202,13 @@ def main() -> None:
         plist = app / "Contents" / "Info.plist"
         for schluessel in ("CFBundleShortVersionString", "CFBundleVersion"):
             subprocess.run(["plutil", "-replace", schluessel, "-string", v, str(plist)], check=True)
-        signiert = mac_signieren(app, WURZEL / "packaging" / "entitlements.mac.plist")
         dmg = AUS / f"{NAME}-{v}-mac-{arch}.dmg"
         dmg.unlink(missing_ok=True)
-        subprocess.run(["hdiutil", "create", "-volname", NAME, "-srcfolder", str(app), "-ov", "-format", "UDZO", str(dmg)], check=True)
-        if signiert:
+        with mac_signierung() as sig:
+            mac_signieren(app, WURZEL / "packaging" / "entitlements.mac.plist", sig)
+            lauf("hdiutil", "create", "-volname", NAME, "-srcfolder", str(app), "-ov", "-format", "UDZO", str(dmg))
             # Die DMG wird eingereicht und bekommt die Heftung; das Bundle darin ist schon signiert.
-            mac_notarisieren(dmg, dmg)
+            mac_notarisieren(dmg, dmg, sig)
         print(dmg)
     elif system == "Windows":
         exe = AUS / f"{NAME}-{v}-win-{arch}.exe"
