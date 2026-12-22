@@ -80,6 +80,10 @@ def main() -> None:
 
     if system == "Darwin":
         app = WURZEL / "dist" / f"{NAME}.app"
+        # PyInstaller schreibt ohne diese Angabe 0.0.0 in das Bundle; vor dem Signieren setzen.
+        plist = app / "Contents" / "Info.plist"
+        for schluessel in ("CFBundleShortVersionString", "CFBundleVersion"):
+            subprocess.run(["plutil", "-replace", schluessel, "-string", v, str(plist)], check=True)
         subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
         dmg = AUS / f"{NAME}-{v}-mac-{arch}.dmg"
         dmg.unlink(missing_ok=True)
