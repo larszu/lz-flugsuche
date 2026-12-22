@@ -70,10 +70,13 @@ def main() -> None:
         "--collect-submodules", "lzflug",
         str(WURZEL / "packaging" / "start.py"),
     ]
+    # App-Icon aus der Familie (larszu/lz-icons); Linux kennt keine --icon-Option.
+    symbole = WURZEL / "packaging"
     if system == "Darwin":
-        args[5:5] = ["--windowed", "--osx-bundle-identifier", "de.zumpelars.flugsuche"]
+        args[5:5] = ["--windowed", "--osx-bundle-identifier", "de.zumpelars.flugsuche",
+                     "--icon", str(symbole / "icon.icns")]
     elif system == "Windows":
-        args[5:5] = ["--onefile", "--noconsole"]
+        args[5:5] = ["--onefile", "--noconsole", "--icon", str(symbole / "icon.ico")]
     else:
         args[5:5] = ["--onefile"]
     subprocess.run(args, cwd=WURZEL, check=True)
