@@ -93,6 +93,7 @@ Tag `v*` setzen und pushen – `.github/workflows/release.yml` baut auf Windows,
 | `lzflug/static/` | Oberfläche (LZM-Web-Stil, hell und dunkel) |
 | `lzflug/app.py` | Einstieg der gepackten App (Browser öffnen, Leerlauf-Ende) |
 | `packaging/build.py` | PyInstaller-Bau für alle Plattformen |
+| `packaging/icon.*`, `lzflug/static/favicon.*` | Programm- und Tab-Symbol aus [larszu/lz-icons](https://github.com/larszu/lz-icons) |
 
 ## Noch offen
 
