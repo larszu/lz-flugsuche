@@ -24,7 +24,7 @@ Grundlage ist eine eigene Recherche (11/2026): Preise steigen nicht durch wieder
 
 Fertige Programme für Windows, macOS (Apple Silicon und Intel) und Linux liegen unter [Releases](../../releases/latest). Doppelklick startet die App und öffnet die Oberfläche im Browser; ist kein Tab mehr offen, beendet sie sich nach drei Minuten von selbst.
 
-- **macOS:** Die App ist nicht von Apple beglaubigt. Beim ersten Start Rechtsklick → *Öffnen*, oder im Terminal `xattr -dr com.apple.quarantine /Applications/LZ-Flugsuche.app`.
+- **macOS:** Die App ist signiert und von Apple beglaubigt, sie öffnet mit normalem Doppelklick.
 - **Windows:** SmartScreen meldet einen unbekannten Herausgeber → *Weitere Informationen* → *Trotzdem ausführen*.
 - **Linux:** Archiv entpacken, `./LZ-Flugsuche` starten.
 
